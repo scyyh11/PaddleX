@@ -35,7 +35,6 @@ from .result import DocPostprocessResult
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 THREADS_ENV_VAR = "PADDLEOCR_DOC_POSTPROCESS_THREADS"
 _IMAGE_REFERENCE = re.compile(r"page(\d+)_(\d+)_(\d+)_(\d+)_(\d+)\.jpg")
-_SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
 
 
 def _parse_device(device):
@@ -115,7 +114,7 @@ def _page_input(result):
     crops = {}
     if _is_paddlex_result(result):
         settings = result.get("model_settings") or {}
-        if settings.get("format_block_content") and isinstance(result, dict):
+        if settings.get("format_block_content"):
             unformatted = type(result)(
                 {
                     **result,
@@ -351,7 +350,6 @@ class DocPostprocessor:
 
         started = time.perf_counter()
         display_name = doc_name or default_doc_name(pages)
-        doc_id = _SAFE_NAME.sub("_", display_name or "document")[:200] or "document"
         page_images = _PageImages(images)
         if all(source is None for source in images):
             logging.warning(
@@ -392,7 +390,7 @@ class DocPostprocessor:
                     )
                     with _GpuContext(device, self.gpu_index):
                         output = engine.process(
-                            doc_id,
+                            display_name,
                             pages=pages,
                             heading_visual=heading_visual,
                             text_visual=text_visual,
