@@ -85,6 +85,7 @@ class PortableTreeClassifier:
             self.leaf_values = tensors["leaf_values"]
             self.base = tensors["base"]
             self.trees = len(self.roots)
+            self._init_sklearn()
         else:
             self.k = int(meta["k"])
             self.n_features = int(meta["n_features"])
@@ -100,6 +101,73 @@ class PortableTreeClassifier:
             self.leaf_values = tensors["leaf_values"]
             self.trees = len(self.base)
             self.booster_ = _PortableBoosterAdapter(self)
+            self._init_lgbm()
+
+    def _init_sklearn(self):
+        self._missing_left_bool = self.missing_left != 0
+        self._base_plus_const = self.base.astype(np.float64, copy=True)
+        if self.trees == 0:
+            self._active_roots = np.empty(0, dtype=np.int32)
+            return
+        root_is_leaf = self.feature[self.roots] < 0
+        if np.any(root_is_leaf):
+            self._base_plus_const += self.leaf_values[self.roots[root_is_leaf]].sum(
+                axis=0
+            )
+        self._active_roots = self.roots[~root_is_leaf].astype(np.int32, copy=False)
+
+    def _init_lgbm(self):
+        self._const_bias = np.zeros(self.k, dtype=np.float64)
+        if self.trees == 0:
+            self._active_roots = np.empty(0, dtype=np.int32)
+            self._class_slices = ()
+            return
+
+        single = self.nleaf <= 1
+        if np.any(single):
+            t_single = np.flatnonzero(single)
+            np.add.at(
+                self._const_bias,
+                t_single % self.k,
+                self.leaf_values[self.leafoff[t_single]],
+            )
+
+        active_t = np.flatnonzero(~single)
+        if active_t.size == 0:
+            self._active_roots = np.empty(0, dtype=np.int32)
+            self._class_slices = ()
+            return
+
+        counts = np.maximum(self.nleaf - 1, 0)
+        node_base = np.repeat(self.base, counts)
+        node_leafoff = np.repeat(self.leafoff, counts)
+        self._g_left = np.where(
+            self.left >= 0, node_base + self.left, ~(node_leafoff + (~self.left))
+        ).astype(np.int32, copy=False)
+        self._g_right = np.where(
+            self.right >= 0, node_base + self.right, ~(node_leafoff + (~self.right))
+        ).astype(np.int32, copy=False)
+
+        dt = self.decision_type
+        mt = (dt >> 2) & 3
+        self._default_left = (dt & 2) != 0
+        self._mt_is_zero = mt == 1
+        self._mt_is_nan = mt == 2
+        self._has_mt_zero = bool(np.any(self._mt_is_zero))
+
+        roots_parts = []
+        slices = []
+        offset = 0
+        cls_mod = active_t % self.k
+        for c in range(self.k):
+            cls_trees = active_t[cls_mod == c]
+            if cls_trees.size:
+                roots_parts.append(self.base[cls_trees])
+                end = offset + int(cls_trees.size)
+                slices.append((c, offset, end))
+                offset = end
+        self._active_roots = np.concatenate(roots_parts).astype(np.int32, copy=False)
+        self._class_slices = tuple(slices)
 
     def _predict_sklearn(self, x):
         if self.kind == "extra":
@@ -110,28 +178,59 @@ class PortableTreeClassifier:
         if n == 0:
             return np.empty((0, len(self.classes_)), dtype=np.float64)
 
-        acc = np.broadcast_to(self.base, (n, self.outputs)).astype(
-            np.float64, copy=True
-        )
-        for t in range(self.trees):
-            nodes = np.full(n, int(self.roots[t]), dtype=np.int32)
-            while True:
-                f = self.feature[nodes]
-                active = f >= 0
-                if not np.any(active):
-                    break
-                act_idx = np.flatnonzero(active)
-                act_nodes = nodes[act_idx]
-                vals = x_arr[act_idx, f[act_idx]]
-                go_left = np.where(
-                    np.isnan(vals),
-                    self.missing_left[act_nodes] != 0,
-                    vals <= self.threshold[act_nodes],
-                )
-                nodes[act_idx] = np.where(
-                    go_left, self.left[act_nodes], self.right[act_nodes]
-                )
-            acc += self.leaf_values[nodes]
+        t_act = len(self._active_roots)
+        if t_act == 0:
+            acc = np.broadcast_to(self._base_plus_const, (n, self.outputs)).astype(
+                np.float64, copy=True
+            )
+        else:
+            acc = np.empty((n, self.outputs), dtype=np.float64)
+            feature = self.feature
+            left = self.left
+            right = self.right
+            threshold = self.threshold
+            missing_left_bool = self._missing_left_bool
+            leaf_values = self.leaf_values
+            active_roots = self._active_roots
+            const_base = self._base_plus_const
+            chunk = max(1, 65536 // t_act)
+
+            for s in range(0, n, chunk):
+                e = min(n, s + chunk)
+                sub_x = x_arr[s:e]
+                m = e - s
+                has_nan = bool(np.isnan(sub_x).any())
+                row_idx = np.repeat(np.arange(m, dtype=np.int32), t_act)
+                cur_nodes = np.tile(active_roots, m)
+                pos = np.arange(m * t_act, dtype=np.int32)
+                leaf_out = np.empty(m * t_act, dtype=np.int32)
+
+                while cur_nodes.size:
+                    vals = sub_x[row_idx, feature[cur_nodes]]
+                    if has_nan:
+                        go_left = np.where(
+                            np.isnan(vals),
+                            missing_left_bool[cur_nodes],
+                            vals <= threshold[cur_nodes],
+                        )
+                    else:
+                        go_left = vals <= threshold[cur_nodes]
+                    nxt = np.where(go_left, left[cur_nodes], right[cur_nodes])
+                    is_leaf = feature[nxt] < 0
+                    if np.any(is_leaf):
+                        leaf_out[pos[is_leaf]] = nxt[is_leaf]
+                        keep = ~is_leaf
+                        if not np.any(keep):
+                            break
+                        cur_nodes = nxt[keep]
+                        row_idx = row_idx[keep]
+                        pos = pos[keep]
+                    else:
+                        cur_nodes = nxt
+
+                acc[s:e] = const_base + leaf_values[leaf_out].reshape(
+                    m, t_act, self.outputs
+                ).sum(axis=1)
 
         if self.kind == "extra":
             return acc / self.trees
@@ -145,38 +244,75 @@ class PortableTreeClassifier:
         n = x_arr.shape[0]
         if n == 0:
             return np.empty((0, self.k), dtype=np.float64)
-        x_arr = np.where(np.abs(x_arr) <= _KZERO, 0.0, x_arr)
-        raw = np.zeros((n, self.k), dtype=np.float64)
+        raw = np.broadcast_to(self._const_bias, (n, self.k)).astype(
+            np.float64, copy=True
+        )
+        t_act = len(self._active_roots)
+        if t_act == 0:
+            return raw
 
-        for t in range(self.trees):
-            nl = int(self.nleaf[t])
-            loff = int(self.leafoff[t])
-            c = t % self.k
-            if nl <= 1:
-                raw[:, c] += float(self.leaf_values[loff])
-                continue
-            b_off = int(self.base[t])
-            nodes = np.zeros(n, dtype=np.int32)
-            active = np.ones(n, dtype=bool)
-            while np.any(active):
-                act_idx = np.flatnonzero(active)
-                g_nodes = b_off + nodes[act_idx]
-                vals = x_arr[act_idx, self.feature[g_nodes]]
-                dt = self.decision_type[g_nodes]
-                mt = (dt >> 2) & 3
-                isnan = np.isnan(vals)
-                vals_clean = np.where(isnan & (mt != 2), 0.0, vals)
-                is_zero = (vals_clean >= -_KZERO) & (vals_clean <= _KZERO)
-                use_default = ((mt == 1) & is_zero) | ((mt == 2) & isnan)
-                go_left = np.where(
-                    use_default,
-                    (dt & 2) != 0,
-                    vals_clean <= self.threshold[g_nodes],
-                )
-                nxt = np.where(go_left, self.left[g_nodes], self.right[g_nodes])
-                nodes[act_idx] = nxt
-                active[act_idx] = nxt >= 0
-            raw[:, c] += self.leaf_values[loff + (~nodes)]
+        x_arr = np.where(np.abs(x_arr) <= _KZERO, 0.0, x_arr)
+        feature = self.feature
+        threshold = self.threshold
+        g_left = self._g_left
+        g_right = self._g_right
+        default_left = self._default_left
+        mt_is_zero = self._mt_is_zero
+        mt_is_nan = self._mt_is_nan
+        has_mt_zero = self._has_mt_zero
+        leaf_values = self.leaf_values
+        active_roots = self._active_roots
+        chunk = max(1, 65536 // t_act)
+
+        for s in range(0, n, chunk):
+            e = min(n, s + chunk)
+            sub_x = x_arr[s:e]
+            m = e - s
+            has_nan = bool(np.isnan(sub_x).any())
+            row_idx = np.repeat(np.arange(m, dtype=np.int32), t_act)
+            cur_nodes = np.tile(active_roots, m)
+            pos = np.arange(m * t_act, dtype=np.int32)
+            leaf_out = np.empty(m * t_act, dtype=np.int32)
+
+            while cur_nodes.size:
+                vals = sub_x[row_idx, feature[cur_nodes]]
+                if has_nan:
+                    mt_z = mt_is_zero[cur_nodes]
+                    mt_n = mt_is_nan[cur_nodes]
+                    isnan = np.isnan(vals)
+                    vals_clean = np.where(isnan & (~mt_n), 0.0, vals)
+                    use_default = (mt_z & (vals_clean == 0.0)) | (mt_n & isnan)
+                    go_left = np.where(
+                        use_default,
+                        default_left[cur_nodes],
+                        vals_clean <= threshold[cur_nodes],
+                    )
+                elif has_mt_zero:
+                    use_default = mt_is_zero[cur_nodes] & (vals == 0.0)
+                    go_left = np.where(
+                        use_default,
+                        default_left[cur_nodes],
+                        vals <= threshold[cur_nodes],
+                    )
+                else:
+                    go_left = vals <= threshold[cur_nodes]
+
+                nxt = np.where(go_left, g_left[cur_nodes], g_right[cur_nodes])
+                done = nxt < 0
+                if np.any(done):
+                    leaf_out[pos[done]] = ~nxt[done]
+                    keep = ~done
+                    if not np.any(keep):
+                        break
+                    cur_nodes = nxt[keep]
+                    row_idx = row_idx[keep]
+                    pos = pos[keep]
+                else:
+                    cur_nodes = nxt
+
+            vals_2d = leaf_values[leaf_out].reshape(m, t_act)
+            for c, cs, ce in self._class_slices:
+                raw[s:e, c] += vals_2d[:, cs:ce].sum(axis=1)
         return raw
 
     def _lgbm_predict(self, x):
