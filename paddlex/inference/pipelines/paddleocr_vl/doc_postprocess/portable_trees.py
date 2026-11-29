@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Safe, pickle-free serialization and evaluation for frozen tree classifiers.
+"""Safe, pickle-free loading and evaluation for pre-exported tree classifiers.
 
-Supports ``ExtraTreesClassifier``, ``HistGradientBoostingClassifier``, and
-``LGBMClassifier`` exported into ``.safetensors`` + ``.json`` pairs so runtime
-inference does not depend on ``pickle``/``joblib`` or pinned ``scikit-learn``/
-``lightgbm`` versions.
+Evaluates ``ExtraTreesClassifier``, ``HistGradientBoostingClassifier``, and
+``LGBMClassifier`` bundles exported as ``.safetensors`` + ``.json`` pairs using
+pure NumPy on CPU so runtime inference does not depend on ``pickle``/``joblib``
+or pinned ``scikit-learn``/``lightgbm`` versions.
 """
 
 import json
@@ -28,19 +28,6 @@ import numpy as np
 
 _KZERO = float(np.float32(1e-35))
 FORMAT_VERSION = 1
-
-
-def _parse_lgbm_text(model_string):
-    head, _, body = model_string.partition("\nTree=")
-    header = dict(line.split("=", 1) for line in head.splitlines() if "=" in line)
-    trees = []
-    for block in ("Tree=" + body).split("\nTree="):
-        block = block if block.startswith("Tree=") else "Tree=" + block
-        text = block.split("end of trees")[0]
-        kv = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
-        if "num_leaves" in kv:
-            trees.append(kv)
-    return header, trees
 
 
 def _sigmoid_list(values, scale=1.0):
@@ -68,162 +55,6 @@ def _softmax_rows(raw):
             wsum += v
         out.append([v / wsum for v in exps])
     return np.asarray(out, dtype=np.float64).reshape(len(raw), len(raw[0]))
-
-
-def _extract_model_spec(prefix, model):
-    """Extract tensors and metadata for one tree classifier under ``prefix``."""
-    tensors = {}
-    meta = {"classes": np.asarray(model.classes_).tolist()}
-    cls_name = type(model).__name__
-
-    if cls_name == "ExtraTreesClassifier":
-        meta["kind"] = "extra"
-        outputs = len(model.classes_)
-        meta["outputs"] = outputs
-        roots, left, right, feature, threshold, missing, values = (
-            [],
-            [],
-            [],
-            [],
-            [],
-            [],
-            [],
-        )
-        for est in model.estimators_:
-            tr = est.tree_
-            offset = len(left)
-            roots.append(offset)
-            v = tr.value[:, 0, :].copy()
-            den = v.sum(axis=1, keepdims=True)
-            v /= np.where(den == 0, 1, den)
-            f = tr.feature.copy()
-            f[tr.children_left < 0] = -1
-            left.extend((np.asarray(tr.children_left) + offset).tolist())
-            right.extend((np.asarray(tr.children_right) + offset).tolist())
-            feature.extend(np.asarray(f).tolist())
-            threshold.extend(np.asarray(tr.threshold).tolist())
-            miss = getattr(tr, "missing_go_to_left", np.zeros(tr.node_count))
-            missing.extend(np.asarray(miss).tolist())
-            values.extend(np.asarray(v).tolist())
-        tensors[f"{prefix}.roots"] = np.asarray(roots, dtype=np.int32)
-        tensors[f"{prefix}.left"] = np.asarray(left, dtype=np.int32)
-        tensors[f"{prefix}.right"] = np.asarray(right, dtype=np.int32)
-        tensors[f"{prefix}.feature"] = np.asarray(feature, dtype=np.int32)
-        tensors[f"{prefix}.threshold"] = np.asarray(threshold, dtype=np.float64)
-        tensors[f"{prefix}.missing_left"] = np.asarray(missing, dtype=np.uint8)
-        tensors[f"{prefix}.leaf_values"] = np.asarray(values, dtype=np.float64)
-        tensors[f"{prefix}.base"] = np.zeros(outputs, dtype=np.float64)
-        return meta, tensors
-
-    if cls_name == "HistGradientBoostingClassifier":
-        meta["kind"] = "hgb"
-        outputs = int(model.n_trees_per_iteration_)
-        meta["outputs"] = outputs
-        roots, left, right, feature, threshold, missing, values = (
-            [],
-            [],
-            [],
-            [],
-            [],
-            [],
-            [],
-        )
-        for iteration in model._predictors:
-            for c, tree in enumerate(iteration):
-                n = tree.nodes
-                if np.any(n["is_categorical"]):
-                    raise ValueError(
-                        "Categorical HistGradientBoostingClassifier trees are not supported"
-                    )
-                offset = len(left)
-                roots.append(offset)
-                f = n["feature_idx"].astype(np.int32)
-                f[n["is_leaf"] != 0] = -1
-                v = np.zeros((len(n), outputs), dtype=np.float64)
-                v[:, c] = n["value"]
-                left.extend((np.asarray(n["left"]) + offset).tolist())
-                right.extend((np.asarray(n["right"]) + offset).tolist())
-                feature.extend(f.tolist())
-                threshold.extend(np.asarray(n["num_threshold"]).tolist())
-                missing.extend(np.asarray(n["missing_go_to_left"]).tolist())
-                values.extend(v.tolist())
-        tensors[f"{prefix}.roots"] = np.asarray(roots, dtype=np.int32)
-        tensors[f"{prefix}.left"] = np.asarray(left, dtype=np.int32)
-        tensors[f"{prefix}.right"] = np.asarray(right, dtype=np.int32)
-        tensors[f"{prefix}.feature"] = np.asarray(feature, dtype=np.int32)
-        tensors[f"{prefix}.threshold"] = np.asarray(threshold, dtype=np.float64)
-        tensors[f"{prefix}.missing_left"] = np.asarray(missing, dtype=np.uint8)
-        tensors[f"{prefix}.leaf_values"] = np.asarray(values, dtype=np.float64)
-        tensors[f"{prefix}.base"] = np.asarray(
-            model._baseline_prediction.reshape(-1), dtype=np.float64
-        )
-        return meta, tensors
-
-    if cls_name == "LGBMClassifier":
-        booster = model.booster_
-        best = booster.best_iteration
-        text = booster.model_to_string(num_iteration=best if best and best > 0 else -1)
-        header, trees = _parse_lgbm_text(text)
-        if any(
-            line.strip() == "average_output"
-            for line in text.partition("\nTree=")[0].splitlines()
-        ):
-            raise ValueError("LightGBM average_output models are not supported")
-        objective = header["objective"].split()
-        obj_kind = objective[0]
-        if obj_kind == "binary":
-            params = dict(p.split(":", 1) for p in objective[1:] if ":" in p)
-            sigmoid = float(params.get("sigmoid", "1"))
-        elif obj_kind == "multiclass":
-            sigmoid = 1.0
-        else:
-            raise ValueError(f"Unsupported LightGBM objective: {header['objective']}")
-        meta["kind"] = f"lgbm_{obj_kind}"
-        meta["k"] = int(header["num_tree_per_iteration"])
-        meta["n_features"] = int(header["max_feature_idx"]) + 1
-        meta["sigmoid"] = sigmoid
-        base, nleaf, leafoff, feat, thr, dt, left, right, leafval = (
-            [],
-            [],
-            [],
-            [],
-            [],
-            [],
-            [],
-            [],
-            [],
-        )
-        for kv in trees:
-            nl = int(kv["num_leaves"])
-            if int(kv.get("num_cat", "0")) or kv.get("is_linear", "0") != "0":
-                raise ValueError(
-                    "Categorical or linear LightGBM trees are not supported"
-                )
-            base.append(len(feat))
-            nleaf.append(nl)
-            leafoff.append(len(leafval))
-            leafval.extend(float(v) for v in kv["leaf_value"].split())
-            if nl > 1:
-                f = [int(v) for v in kv["split_feature"].split()]
-                feat.extend(f)
-                thr.extend(float(v) for v in kv["threshold"].split())
-                dt.extend(int(v) for v in kv["decision_type"].split())
-                left.extend(int(v) for v in kv["left_child"].split())
-                right.extend(int(v) for v in kv["right_child"].split())
-                if any(d & 1 for d in dt[-len(f) :]):
-                    raise ValueError("Categorical LightGBM splits are not supported")
-        tensors[f"{prefix}.nleaf"] = np.asarray(nleaf, dtype=np.int32)
-        tensors[f"{prefix}.base"] = np.asarray(base, dtype=np.int32)
-        tensors[f"{prefix}.leafoff"] = np.asarray(leafoff, dtype=np.int32)
-        tensors[f"{prefix}.feature"] = np.asarray(feat, dtype=np.int32)
-        tensors[f"{prefix}.threshold"] = np.asarray(thr, dtype=np.float64)
-        tensors[f"{prefix}.decision_type"] = np.asarray(dt, dtype=np.uint8)
-        tensors[f"{prefix}.left"] = np.asarray(left, dtype=np.int32)
-        tensors[f"{prefix}.right"] = np.asarray(right, dtype=np.int32)
-        tensors[f"{prefix}.leaf_values"] = np.asarray(leafval, dtype=np.float64)
-        return meta, tensors
-
-    raise TypeError(f"Unsupported model type for portable export: {cls_name}")
 
 
 class _PortableBoosterAdapter:
@@ -367,47 +198,6 @@ class PortableTreeClassifier:
                 return np.empty((0, 2), dtype=np.float64)
             return np.column_stack([1.0 - pred, pred])
         return pred
-
-
-def save_portable_package(package, base_path):
-    """Export a model package dict to ``<base_path>.safetensors`` and ``<base_path>.json``."""
-    from safetensors.numpy import save_file
-
-    base = pathlib.Path(base_path)
-    if base.suffix in (".safetensors", ".json", ".joblib"):
-        base = base.with_suffix("")
-    base.parent.mkdir(parents=True, exist_ok=True)
-
-    tensors = {}
-    models_meta = {}
-    extras = {}
-    for key, val in package.items():
-        if key == "training_documents":
-            continue
-        cls_name = type(val).__name__
-        if cls_name in (
-            "ExtraTreesClassifier",
-            "HistGradientBoostingClassifier",
-            "LGBMClassifier",
-        ):
-            m_meta, m_tensors = _extract_model_spec(key, val)
-            models_meta[key] = m_meta
-            tensors.update(m_tensors)
-        elif isinstance(val, PortableTreeClassifier):
-            raise TypeError("Re-exporting PortableTreeClassifier is not required")
-        elif isinstance(val, (str, int, float, bool, list, dict)) or val is None:
-            extras[key] = val
-
-    meta_doc = {
-        "format_version": FORMAT_VERSION,
-        "models": models_meta,
-        "extras": extras,
-    }
-    sf_path = base.with_suffix(".safetensors")
-    js_path = base.with_suffix(".json")
-    save_file(tensors, str(sf_path))
-    js_path.write_text(json.dumps(meta_doc, indent=1), encoding="utf-8")
-    return sf_path, js_path
 
 
 def load_portable_package(safetensors_path):

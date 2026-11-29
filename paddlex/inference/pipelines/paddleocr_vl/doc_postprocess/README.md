@@ -10,7 +10,7 @@ Configured in `paddlex/configs/pipelines/PaddleOCR-VL-1.8.yaml`:
 - `doc_postprocess_models_dir: null` — explicit bundle directory (overrides `$PADDLEX_DOC_POSTPROCESS_MODELS` / `$PADDLEOCR_DOC_POSTPROCESS_MODELS` / `~/.paddlex/doc_postprocess/models`, respecting `$PADDLE_PDX_CACHE_HOME`).
 - `doc_postprocess_device: "cpu"` — `"cpu"` (default), `"auto"`, `"gpu"`, or `"gpu:<index>"`. Portable `.safetensors` tree bundles run purely on CPU (NumPy); CuPy GPU execution applies only to legacy `.joblib` bundles.
 
-Pre-built model bundles are published separately through PaddleX / PaddleOCR model release channels (not stored in git) and can be verified with `python -m paddlex.inference.pipelines.paddleocr_vl.doc_postprocess.bundle check`.
+Pre-built model bundles are published separately through PaddleX / PaddleOCR model release channels (not stored in git) and can be verified with `DocPostprocessor.available()` or `models.check()`.
 
 ```python
 from paddlex import create_pipeline
@@ -40,12 +40,7 @@ doc = processor.process(pages)
 
 ## Portable Model Bundle (`.safetensors`) and Runtime Formats
 
-Portable bundles use `.safetensors` + `.json` (pure-NumPy CPU tree evaluation) so no `pickle`/`joblib` deserialization or `lightgbm` runtime is required for inference:
-
-```bash
-python -m paddlex.inference.pipelines.paddleocr_vl.doc_postprocess.bundle export-portable /path/to/joblib-models /path/to/portable-models
-python -m paddlex.inference.pipelines.paddleocr_vl.doc_postprocess.bundle check /path/to/portable-models
-```
+Portable bundles use `.safetensors` + `.json` (pure-NumPy CPU tree evaluation) so no `pickle`/`joblib` deserialization or `lightgbm` runtime is required for inference.
 
 For legacy `.joblib` bundles, `ModelStore` falls back to `joblib.load` (requiring the `doc-postprocess` optional extra).
 
@@ -55,7 +50,7 @@ A single `DocPostprocessor` instance serializes `process()` / `process_pages()` 
 
 - `config.py` — frozen `DocPostprocessConfig` dataclass for all pipeline thresholds and rule switches.
 - `features.py` — multi-threaded grayscale conversion (libpng-exact) and Otsu-binarized typography/line measurements.
-- `portable_trees.py` / `models.py` / `bundle.py` — safe `.safetensors` tree serialization, pure-NumPy evaluator, and instance-scoped `ModelStore`.
+- `portable_trees.py` / `models.py` — safe `.safetensors` tree loading, pure-NumPy evaluator, and instance-scoped `ModelStore`.
 - `pipeline.py` — `DocPostprocessor` orchestrator with request-local `ContextVar` scoping.
 - `result.py` — `DocPostprocessResult` compatible with PaddleX Markdown/JSON output conventions.
 - `engine/` — 5-stage document engine (`headings` -> `tables` -> `text` -> `graphic/layout cleanup` -> `render`).

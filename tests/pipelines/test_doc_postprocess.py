@@ -21,10 +21,12 @@ import difflib
 import functools
 import gc
 import importlib
+import importlib.util
 import json
 import math
 import os
 import random
+import shutil
 import sys
 import threading
 import zipfile
@@ -36,6 +38,7 @@ import joblib
 import numpy as np
 import pytest
 import yaml
+from safetensors.numpy import save_file as _save_safetensors
 from sklearn.ensemble import ExtraTreesClassifier, HistGradientBoostingClassifier
 
 try:
@@ -49,7 +52,6 @@ from paddlex.inference.pipelines.paddleocr_vl.doc_postprocess import (
     DocPostprocessor,
     DocPostprocessResult,
     ModelBundleError,
-    bundle,
     features,
     models,
     portable_trees,
@@ -158,6 +160,215 @@ end of trees
 """
 
 
+def _parse_lgbm_text(model_string):
+    head, _, body = model_string.partition("\nTree=")
+    header = dict(line.split("=", 1) for line in head.splitlines() if "=" in line)
+    trees = []
+    for block in ("Tree=" + body).split("\nTree="):
+        block = block if block.startswith("Tree=") else "Tree=" + block
+        text = block.split("end of trees")[0]
+        kv = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+        if "num_leaves" in kv:
+            trees.append(kv)
+    return header, trees
+
+
+def _extract_model_spec(prefix, model):
+    tensors = {}
+    meta = {"classes": np.asarray(model.classes_).tolist()}
+    cls_name = type(model).__name__
+
+    if cls_name == "ExtraTreesClassifier":
+        meta["kind"] = "extra"
+        outputs = len(model.classes_)
+        meta["outputs"] = outputs
+        roots, left, right, feature, threshold, missing, values = (
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+        )
+        for est in model.estimators_:
+            tr = est.tree_
+            offset = len(left)
+            roots.append(offset)
+            v = tr.value[:, 0, :].copy()
+            den = v.sum(axis=1, keepdims=True)
+            v /= np.where(den == 0, 1, den)
+            f = tr.feature.copy()
+            f[tr.children_left < 0] = -1
+            left.extend((np.asarray(tr.children_left) + offset).tolist())
+            right.extend((np.asarray(tr.children_right) + offset).tolist())
+            feature.extend(np.asarray(f).tolist())
+            threshold.extend(np.asarray(tr.threshold).tolist())
+            miss = getattr(tr, "missing_go_to_left", np.zeros(tr.node_count))
+            missing.extend(np.asarray(miss).tolist())
+            values.extend(np.asarray(v).tolist())
+        tensors[f"{prefix}.roots"] = np.asarray(roots, dtype=np.int32)
+        tensors[f"{prefix}.left"] = np.asarray(left, dtype=np.int32)
+        tensors[f"{prefix}.right"] = np.asarray(right, dtype=np.int32)
+        tensors[f"{prefix}.feature"] = np.asarray(feature, dtype=np.int32)
+        tensors[f"{prefix}.threshold"] = np.asarray(threshold, dtype=np.float64)
+        tensors[f"{prefix}.missing_left"] = np.asarray(missing, dtype=np.uint8)
+        tensors[f"{prefix}.leaf_values"] = np.asarray(values, dtype=np.float64)
+        tensors[f"{prefix}.base"] = np.zeros(outputs, dtype=np.float64)
+        return meta, tensors
+
+    if cls_name == "HistGradientBoostingClassifier":
+        meta["kind"] = "hgb"
+        outputs = int(model.n_trees_per_iteration_)
+        meta["outputs"] = outputs
+        roots, left, right, feature, threshold, missing, values = (
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+        )
+        for iteration in model._predictors:
+            for c, tree in enumerate(iteration):
+                n = tree.nodes
+                offset = len(left)
+                roots.append(offset)
+                f = n["feature_idx"].astype(np.int32)
+                f[n["is_leaf"] != 0] = -1
+                v = np.zeros((len(n), outputs), dtype=np.float64)
+                v[:, c] = n["value"]
+                left.extend((np.asarray(n["left"]) + offset).tolist())
+                right.extend((np.asarray(n["right"]) + offset).tolist())
+                feature.extend(f.tolist())
+                threshold.extend(np.asarray(n["num_threshold"]).tolist())
+                missing.extend(np.asarray(n["missing_go_to_left"]).tolist())
+                values.extend(v.tolist())
+        tensors[f"{prefix}.roots"] = np.asarray(roots, dtype=np.int32)
+        tensors[f"{prefix}.left"] = np.asarray(left, dtype=np.int32)
+        tensors[f"{prefix}.right"] = np.asarray(right, dtype=np.int32)
+        tensors[f"{prefix}.feature"] = np.asarray(feature, dtype=np.int32)
+        tensors[f"{prefix}.threshold"] = np.asarray(threshold, dtype=np.float64)
+        tensors[f"{prefix}.missing_left"] = np.asarray(missing, dtype=np.uint8)
+        tensors[f"{prefix}.leaf_values"] = np.asarray(values, dtype=np.float64)
+        tensors[f"{prefix}.base"] = np.asarray(
+            model._baseline_prediction.reshape(-1), dtype=np.float64
+        )
+        return meta, tensors
+
+    if cls_name == "LGBMClassifier":
+        booster = model.booster_
+        best = booster.best_iteration
+        text = booster.model_to_string(num_iteration=best if best and best > 0 else -1)
+        header, trees = _parse_lgbm_text(text)
+        objective = header["objective"].split()
+        obj_kind = objective[0]
+        if obj_kind == "binary":
+            params = dict(p.split(":", 1) for p in objective[1:] if ":" in p)
+            sigmoid = float(params.get("sigmoid", "1"))
+        else:
+            sigmoid = 1.0
+        meta["kind"] = f"lgbm_{obj_kind}"
+        meta["k"] = int(header["num_tree_per_iteration"])
+        meta["n_features"] = int(header["max_feature_idx"]) + 1
+        meta["sigmoid"] = sigmoid
+        base, nleaf, leafoff, feat, thr, dt, left, right, leafval = (
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+        )
+        for kv in trees:
+            nl = int(kv["num_leaves"])
+            base.append(len(feat))
+            nleaf.append(nl)
+            leafoff.append(len(leafval))
+            leafval.extend(float(v) for v in kv["leaf_value"].split())
+            if nl > 1:
+                f = [int(v) for v in kv["split_feature"].split()]
+                feat.extend(f)
+                thr.extend(float(v) for v in kv["threshold"].split())
+                dt.extend(int(v) for v in kv["decision_type"].split())
+                left.extend(int(v) for v in kv["left_child"].split())
+                right.extend(int(v) for v in kv["right_child"].split())
+        tensors[f"{prefix}.nleaf"] = np.asarray(nleaf, dtype=np.int32)
+        tensors[f"{prefix}.base"] = np.asarray(base, dtype=np.int32)
+        tensors[f"{prefix}.leafoff"] = np.asarray(leafoff, dtype=np.int32)
+        tensors[f"{prefix}.feature"] = np.asarray(feat, dtype=np.int32)
+        tensors[f"{prefix}.threshold"] = np.asarray(thr, dtype=np.float64)
+        tensors[f"{prefix}.decision_type"] = np.asarray(dt, dtype=np.uint8)
+        tensors[f"{prefix}.left"] = np.asarray(left, dtype=np.int32)
+        tensors[f"{prefix}.right"] = np.asarray(right, dtype=np.int32)
+        tensors[f"{prefix}.leaf_values"] = np.asarray(leafval, dtype=np.float64)
+        return meta, tensors
+
+    raise TypeError(f"Unsupported test model type: {cls_name}")
+
+
+def _save_portable_package(package, base_path):
+    """Test fixture helper: serialize synthetic trees to `.safetensors` + `.json`."""
+    base = Path(base_path)
+    if base.suffix in (".safetensors", ".json", ".joblib"):
+        base = base.with_suffix("")
+    base.parent.mkdir(parents=True, exist_ok=True)
+    tensors = {}
+    models_meta = {}
+    extras = {}
+    for key, val in package.items():
+        if key == "training_documents":
+            continue
+        if type(val).__name__ in (
+            "ExtraTreesClassifier",
+            "HistGradientBoostingClassifier",
+            "LGBMClassifier",
+        ):
+            m_meta, m_tensors = _extract_model_spec(key, val)
+            models_meta[key] = m_meta
+            tensors.update(m_tensors)
+        elif isinstance(val, (str, int, float, bool, list, dict)) or val is None:
+            extras[key] = val
+    meta_doc = {
+        "format_version": portable_trees.FORMAT_VERSION,
+        "models": models_meta,
+        "extras": extras,
+    }
+    sf_path = base.with_suffix(".safetensors")
+    js_path = base.with_suffix(".json")
+    _save_safetensors(tensors, str(sf_path))
+    js_path.write_text(json.dumps(meta_doc, indent=1), encoding="utf-8")
+    return sf_path, js_path
+
+
+def _export_dummy_portable_bundle(src: Path, dst: Path):
+    """Test fixture helper: convert synthetic `.joblib` bundle to `.safetensors`."""
+    dst.mkdir(parents=True, exist_ok=True)
+    default_fold = models.read_bundle(src).get("default_fold", 0)
+    for family, (stem_pattern, required) in models.FAMILIES.items():
+        src_dir = src / family
+        dst_dir = dst / family
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for req in required:
+            src_req = src_dir / req
+            if src_req.is_file():
+                shutil.copyfile(src_req, dst_dir / req)
+        for fold in ("final", default_fold):
+            stem = stem_pattern.format(fold)
+            jb = src_dir / f"{stem}.joblib"
+            if jb.is_file():
+                _save_portable_package(joblib.load(jb), dst_dir / stem)
+    (dst / "bundle.json").write_text(
+        json.dumps({"default_fold": default_fold, "format": "safetensors"}, indent=1),
+        encoding="utf-8",
+    )
+    return dst
+
+
 def _create_dummy_joblib_bundle(root: Path):
     rng = np.random.default_rng(42)
     x_bin = rng.normal(size=(40, 6)).astype(np.float32)
@@ -250,12 +461,24 @@ class TestArchitectureHygiene:
             postprocess.process_in_memory, "_source_text_structure", False
         )
         assert unified.__name__.endswith(".engine.unified")
+        assert (
+            importlib.util.find_spec(
+                "paddlex.inference.pipelines.paddleocr_vl.doc_postprocess.bundle"
+            )
+            is None
+        )
+        for export_attr in (
+            "save_portable_package",
+            "_extract_model_spec",
+            "_parse_lgbm_text",
+        ):
+            assert not hasattr(portable_trees, export_attr)
 
     def test_multiple_doc_postprocessor_instances_coexist(self, tmp_path):
         dir_a = _create_dummy_joblib_bundle(tmp_path / "bundle_a")
         dir_b = _create_dummy_joblib_bundle(tmp_path / "bundle_b")
-        port_a = bundle.export_portable(dir_a, tmp_path / "port_a")
-        port_b = bundle.export_portable(dir_b, tmp_path / "port_b")
+        port_a = _export_dummy_portable_bundle(dir_a, tmp_path / "port_a")
+        port_b = _export_dummy_portable_bundle(dir_b, tmp_path / "port_b")
 
         cfg_a = DocPostprocessConfig(heading_keep_old=0.45)
         cfg_b = DocPostprocessConfig(heading_keep_old=0.65)
@@ -396,7 +619,7 @@ class TestPortableTreesAndBundles:
             "feature_version": 2,
             "training_documents": {"secret_doc"},
         }
-        sf_path, js_path = portable_trees.save_portable_package(pkg, tmp_path / "m")
+        sf_path, js_path = _save_portable_package(pkg, tmp_path / "m")
         assert sf_path.is_file() and js_path.is_file()
         loaded = portable_trees.load_portable_package(sf_path)
         assert "training_documents" not in loaded
@@ -422,7 +645,7 @@ class TestPortableTreesAndBundles:
     def test_safetensors_lgbm_text_spec_binary_and_multiclass(self, tmp_path):
         fake_bin = _FakeLGBMClassifier(_SAMPLE_LGBM_BINARY_TEXT, [0, 1])
         fake_mc = _FakeLGBMClassifier(_SAMPLE_LGBM_MULTICLASS_TEXT, [-1, 0, 1])
-        sf_path, _ = portable_trees.save_portable_package(
+        sf_path, _ = _save_portable_package(
             {"bin": fake_bin, "mc": fake_mc}, tmp_path / "lgbm"
         )
         loaded = portable_trees.load_portable_package(sf_path)
@@ -472,9 +695,7 @@ class TestPortableTreesAndBundles:
         x_test[0, 0] = np.nan
         x_test[1, 2] = 1e-36
 
-        sf_path, _ = portable_trees.save_portable_package(
-            {"lgb": lgb_bin}, tmp_path / "live_lgb"
-        )
+        sf_path, _ = _save_portable_package({"lgb": lgb_bin}, tmp_path / "live_lgb")
         loaded = portable_trees.load_portable_package(sf_path)
         np.testing.assert_allclose(
             loaded["lgb"].predict_proba(x_test),
@@ -483,10 +704,10 @@ class TestPortableTreesAndBundles:
             rtol=1e-12,
         )
 
-    def test_bundle_export_portable_and_end_to_end_pipeline(self, tmp_path):
+    def test_portable_bundle_end_to_end_pipeline(self, tmp_path):
         src = _create_dummy_joblib_bundle(tmp_path / "src_joblib")
         dst = tmp_path / "dst_portable"
-        bundle.export_portable(src, dst)
+        _export_dummy_portable_bundle(src, dst)
 
         assert models.problems(dst) == []
         assert not list(dst.rglob("*.joblib"))
@@ -799,7 +1020,7 @@ class TestPaddleOCRVLIntegration:
 
     def test_restructure_pages_concatenate_serving_and_docx_export(self, tmp_path):
         src = _create_dummy_joblib_bundle(tmp_path / "src_joblib")
-        dst = bundle.export_portable(src, tmp_path / "dst_portable")
+        dst = _export_dummy_portable_bundle(src, tmp_path / "dst_portable")
         pipeline = object.__new__(_PaddleOCRVLPipeline)
         pipeline.use_doc_postprocess = True
         pipeline.doc_postprocess_models_dir = str(dst)
@@ -1046,7 +1267,7 @@ class TestPaddleOCRVLIntegration:
 
     def test_per_page_json_preserves_geometry_and_group_id(self, tmp_path):
         src = _create_dummy_joblib_bundle(tmp_path / "src_joblib")
-        dst = bundle.export_portable(src, tmp_path / "dst_portable")
+        dst = _export_dummy_portable_bundle(src, tmp_path / "dst_portable")
         pipeline = object.__new__(_PaddleOCRVLPipeline)
         pipeline.use_doc_postprocess = True
         pipeline.doc_postprocess_models_dir = str(dst)
@@ -1125,7 +1346,7 @@ class TestPaddleOCRVLIntegration:
 
     def test_models_problems_rejects_partial_heading_final_bundle(self, tmp_path):
         src = _create_dummy_joblib_bundle(tmp_path / "src_joblib")
-        dst = bundle.export_portable(src, tmp_path / "partial_bundle")
+        dst = _export_dummy_portable_bundle(src, tmp_path / "partial_bundle")
         assert models.problems(dst) == []
 
         # Rename only headings to `final` while leaving parents/spans/graph at fold-0
@@ -1184,7 +1405,7 @@ class TestPaddleOCRVLIntegration:
 
         # Also cover BS4 fallback and empty previous + non-empty current table
         src = _create_dummy_joblib_bundle(tmp_path / "src_joblib")
-        dst = bundle.export_portable(src, tmp_path / "dst_portable")
+        dst = _export_dummy_portable_bundle(src, tmp_path / "dst_portable")
         pages = [
             {
                 "input_path": "empty_tables.pdf",
@@ -1235,7 +1456,7 @@ class TestPaddleOCRVLIntegration:
 
     def test_restructure_pages_applies_final_markdown_repairs(self, tmp_path):
         src = _create_dummy_joblib_bundle(tmp_path / "src_joblib")
-        dst = bundle.export_portable(src, tmp_path / "dst_portable")
+        dst = _export_dummy_portable_bundle(src, tmp_path / "dst_portable")
         pipeline = object.__new__(_PaddleOCRVLPipeline)
         pipeline.use_doc_postprocess = True
         pipeline.doc_postprocess_models_dir = str(dst)
@@ -1371,7 +1592,7 @@ class TestPaddleOCRVLIntegration:
         from PIL import Image
 
         src = _create_dummy_joblib_bundle(tmp_path / "src_joblib")
-        dst = bundle.export_portable(src, tmp_path / "dst_portable")
+        dst = _export_dummy_portable_bundle(src, tmp_path / "dst_portable")
         pipeline = object.__new__(_PaddleOCRVLPipeline)
         pipeline.use_doc_postprocess = True
         pipeline.doc_postprocess_models_dir = str(dst)
@@ -1595,7 +1816,7 @@ class TestPaddleOCRVLIntegration:
         )
 
         src = _create_dummy_joblib_bundle(tmp_path / "src_joblib")
-        dst = bundle.export_portable(src, tmp_path / "dst_portable")
+        dst = _export_dummy_portable_bundle(src, tmp_path / "dst_portable")
         pipeline = object.__new__(_PaddleOCRVLPipeline)
         pipeline.use_doc_postprocess = True
         pipeline.doc_postprocess_models_dir = str(dst)
@@ -1650,7 +1871,7 @@ class TestPaddleOCRVLIntegration:
         from PIL import Image
 
         src = _create_dummy_joblib_bundle(tmp_path / "src_joblib")
-        dst = bundle.export_portable(src, tmp_path / "dst_portable")
+        dst = _export_dummy_portable_bundle(src, tmp_path / "dst_portable")
         pipeline = object.__new__(_PaddleOCRVLPipeline)
         pipeline.use_doc_postprocess = True
         pipeline.doc_postprocess_models_dir = str(dst)
@@ -1748,7 +1969,7 @@ class TestPaddleOCRVLIntegration:
         from PIL import Image
 
         src = _create_dummy_joblib_bundle(tmp_path / "src_joblib")
-        dst = bundle.export_portable(src, tmp_path / "dst_portable")
+        dst = _export_dummy_portable_bundle(src, tmp_path / "dst_portable")
         pipeline = object.__new__(_PaddleOCRVLPipeline)
         pipeline.use_doc_postprocess = True
         pipeline.doc_postprocess_models_dir = str(dst)
@@ -1822,7 +2043,7 @@ class TestPaddleOCRVLIntegration:
         from PIL import Image
 
         src = _create_dummy_joblib_bundle(tmp_path / "src_joblib")
-        dst = bundle.export_portable(src, tmp_path / "dst_portable")
+        dst = _export_dummy_portable_bundle(src, tmp_path / "dst_portable")
         pipeline = object.__new__(_PaddleOCRVLPipeline)
         pipeline.use_doc_postprocess = True
         pipeline.doc_postprocess_models_dir = str(dst)
@@ -1994,7 +2215,7 @@ class TestPaddleOCRVLIntegration:
 
     def test_joblib_bundle_with_training_documents_runs_in_inference(self, tmp_path):
         src = _create_dummy_joblib_bundle(tmp_path / "src_joblib")
-        portable_dir = bundle.export_portable(src, tmp_path / "portable")
+        portable_dir = _export_dummy_portable_bundle(src, tmp_path / "portable")
         bundle_dir = tmp_path / "joblib_with_train_docs"
         for family, pattern in (
             ("headings", "fold-0"),
@@ -2077,7 +2298,7 @@ class TestPaddleOCRVLIntegration:
         self, tmp_path
     ):
         src = _create_dummy_joblib_bundle(tmp_path / "src_joblib")
-        dst = bundle.export_portable(src, tmp_path / "dst_portable")
+        dst = _export_dummy_portable_bundle(src, tmp_path / "dst_portable")
 
         pipeline = _PaddleOCRVLPipeline(
             {"doc_postprocess_models_dir": str(dst)}, initial_predictor=False
