@@ -1,0 +1,25 @@
+name: Check PaddleTest commands
+on:
+  push:
+    branches: [ci/replay-gpu-c3247d7]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test the actual worker supervisor
+        run: |
+          python -m pip install pytest
+          python -m pytest -q tests/test_parallel_gpu_ci.py
+      - name: Verify the pinned PaddleTest command matrix without model execution
+        run: |
+          mkdir -p "$RUNNER_TEMP/p3data"
+          curl -fsSL --max-time 60 --retry 2 https://paddle-model-ecology.bj.bcebos.com/paddlex/tmp/CICE/PaddleTest.tar -o "$RUNNER_TEMP/ci.tar"
+          echo "b0a5b9fc7162288f03fc26f214d2ed6ec63b267d2e8df75aca49b461c868339b  $RUNNER_TEMP/ci.tar" | sha256sum -c -
+          tar xf "$RUNNER_TEMP/ci.tar" -C "$RUNNER_TEMP/p3data"
+          python .github/replay-paddletest.py
