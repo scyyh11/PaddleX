@@ -1,0 +1,57 @@
+name: Measure PaddleX CPU test setup
+on:
+  push:
+    branches: [ci/measure-cpu-b97c103]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
+    env:
+      PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: "True"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      TRIAL: ${{ matrix.trial }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Compare pip and test wall times
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, subprocess, time, sys, hashlib, pathlib, json, xml.etree.ElementTree as ET
+          work = pathlib.Path(os.environ["RUNNER_TEMP"])
+          def run(mode, cache):
+              path = work / (mode + "-" + cache)
+              path.mkdir()
+              root = path / "source"
+              root.mkdir()
+              subprocess.run(["git","archive","--format=tar","HEAD"],stdout=open(path/"checkout.tar","wb"),check=True)
+              subprocess.run(["tar","xf",path/"checkout.tar","-C",root],check=True)
+              subprocess.run([sys.executable,"-m","venv",path/"env"],check=True)
+              py = str(path/"env/bin/python")
+              env = dict(os.environ,PIP_CACHE_DIR=str(work/("pip-"+mode)),PIP_DISABLE_PIP_VERSION_CHECK="1",PADDLE_PDX_CACHE_HOME=str(path/"cache"))
+              def timed(*args):
+                  t=time.monotonic()
+                  subprocess.run([py,"-m",*args],cwd=root,env=env,check=True)
+                  return round(time.monotonic()-t,2)
+              extra=["--no-compile"] if mode=="lazy" else []
+              install=timed("pip","install","-q",*extra,"pytest","Markdown","beautifulsoup4",".[ocr,serving]","lightgbm")
+              check=timed("pip","check")
+              test=timed("pytest","-q","-ra","-o","junit_family=legacy","--junitxml="+str(path/"unit.xml"),"tests")
+              cases=sorted((t.get("classname"),t.get("name"),t.find("skipped") is not None) for t in ET.parse(path/"unit.xml").iter("testcase"))
+              digest=hashlib.sha256(json.dumps(cases).encode()).hexdigest()
+              print("MEASURE",mode,cache,install,check,test,round(install+check+test,2),len(cases),digest,flush=True)
+              return digest
+          modes=["default","lazy"] if os.environ["TRIAL"]!="2" else ["lazy","default"]
+          assert len(set([run(m,"cold") for m in modes]+[run(m,"warm") for m in reversed(modes)]))==1
+          PY
